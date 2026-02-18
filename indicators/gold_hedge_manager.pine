@@ -1,0 +1,256 @@
+// ═══════════════════════════════════════════════════════════════
+// Gold Hedge Manager | XAU/USD 1-Minuto
+// ═══════════════════════════════════════════════════════════════
+//
+// LOGICA STRATEGIA:
+//   1. Apri posizione principale (Long o Short) con TP = +$tp_usd
+//   2. Stop order contrario a -$tp_usd dal tuo ingresso
+//   3. Se il TP viene colpito → profitto + cancella stop order
+//   4. Se lo stop order si attiva → HEDGE ATTIVO (2 posizioni)
+//   5. Attendi segnale EMA cross + RSI per capire la direzione
+//   6. Chiudi la gamba perdente → la gamba superstite va al BE combinato
+//
+// MATEMATICA BREAKEVEN:
+//   Con entrambe aperte: P&L combinato = sempre -$tp_usd (costante)
+//   Alla chiusura della gamba perdente al prezzo X:
+//     → Gamba superstite SHORT: BE target = X - tp_usd
+//     → Gamba superstite LONG:  BE target = X + tp_usd
+//
+// ═══════════════════════════════════════════════════════════════
+//@version=5
+indicator("Gold Hedge Manager | 1M XAU/USD", overlay=true,
+          max_lines_count=20, max_labels_count=100,
+          max_bars_back=500)
+
+// ───────────────────────────────────────────────────────────────
+// INPUTS
+// ───────────────────────────────────────────────────────────────
+grp_trade = "Posizioni Aperte"
+long_entry  = input.float(0.0,   "Ingresso Long ($)",     group=grp_trade, step=0.1,
+                           tooltip="Inserisci il prezzo di apertura della posizione LONG")
+short_entry = input.float(0.0,   "Ingresso Short ($)",    group=grp_trade, step=0.1,
+                           tooltip="Inserisci il prezzo di apertura della posizione SHORT (hedge)")
+lot_size    = input.float(1.0,   "Lot Size (oz)",         group=grp_trade, minval=0.01, step=0.01)
+tp_usd      = input.float(3.0,   "TP / Hedge distanza $", group=grp_trade, minval=0.1,  step=0.1)
+hedge_on    = input.bool(false,  "Hedge Attivo",          group=grp_trade,
+                          tooltip="Attiva quando entrambe le posizioni sono aperte")
+
+grp_signal = "Segnale di Uscita"
+ema_fast    = input.int(3,    "EMA Veloce",        group=grp_signal, minval=1,  maxval=50)
+ema_mid     = input.int(8,    "EMA Media",         group=grp_signal, minval=1,  maxval=50)
+ema_slow    = input.int(13,   "EMA Lenta",         group=grp_signal, minval=1,  maxval=50)
+rsi_len     = input.int(7,    "RSI Periodo",       group=grp_signal, minval=2,  maxval=30)
+rsi_bull    = input.int(52,   "RSI Soglia Bull",   group=grp_signal, minval=40, maxval=70,
+                         tooltip="RSI sopra questa soglia = contesto rialzista")
+rsi_bear    = input.int(48,   "RSI Soglia Bear",   group=grp_signal, minval=30, maxval=60,
+                         tooltip="RSI sotto questa soglia = contesto ribassista")
+body_min    = input.float(0.5, "Min Body %",       group=grp_signal, minval=0.1, maxval=1.0, step=0.05,
+                           tooltip="Percentuale minima del corpo candela sul range totale (filtro falsi segnali)")
+
+grp_display = "Visualizzazione"
+show_emas   = input.bool(true,  "Mostra EMA",       group=grp_display)
+show_table  = input.bool(true,  "Mostra Tabella",   group=grp_display)
+show_be     = input.bool(true,  "Mostra Linee BE",  group=grp_display)
+
+// ───────────────────────────────────────────────────────────────
+// INDICATORI: EMA + RSI
+// ───────────────────────────────────────────────────────────────
+f = ta.ema(close, ema_fast)
+m = ta.ema(close, ema_mid)
+s = ta.ema(close, ema_slow)
+rsi = ta.rsi(close, rsi_len)
+
+// Filtro corpo candela: corpo deve essere almeno body_min % del range
+candle_range = high - low
+candle_body  = math.abs(close - open)
+body_ok      = candle_range > 0 and (candle_body / candle_range) >= body_min
+
+// Allineamento EMA (contesto direzionale)
+bull_align = f > m and m > s
+bear_align = f < m and m < s
+
+// Cross EMA veloce / media (trigger del segnale)
+bull_cross = ta.crossover(f, m)
+bear_cross = ta.crossunder(f, m)
+
+// ───────────────────────────────────────────────────────────────
+// SEGNALI DI USCITA
+// Lettura: "chiudi la gamba perdente X, tieni la gamba Y"
+// ───────────────────────────────────────────────────────────────
+
+// Segnale RIALZISTA → chiudi la posizione SHORT perdente, tieni il LONG
+// (da usare se il LONG era il main e lo SHORT è l'hedge)
+sig_close_short = hedge_on and bull_cross and bull_align and rsi > rsi_bull and body_ok
+
+// Segnale RIBASSISTA → chiudi la posizione LONG perdente, tieni lo SHORT
+// (da usare se lo SHORT era il main e il LONG è l'hedge)
+sig_close_long  = hedge_on and bear_cross and bear_align and rsi < rsi_bear and body_ok
+
+// ───────────────────────────────────────────────────────────────
+// CALCOLI P&L E BREAKEVEN
+// ───────────────────────────────────────────────────────────────
+
+// P&L correnti delle singole gambe
+long_pnl  = long_entry  > 0 ? (close - long_entry)  * lot_size : 0.0
+short_pnl = short_entry > 0 ? (short_entry - close) * lot_size : 0.0
+
+// P&L combinato (se hedge attivo = sempre -tp_usd finché entrambe aperte)
+combined_pnl = hedge_on ? long_pnl + short_pnl : 0.0
+
+// Breakeven target per la gamba superstite al momento del segnale (prezzo attuale)
+// Matematica: gamba superstite deve percorrere esattamente tp_usd dal prezzo di chiusura
+be_close_long  = close - tp_usd  // chiudo il LONG ora → SHORT deve andare qui
+be_close_short = close + tp_usd  // chiudo lo SHORT ora → LONG deve andare qui
+
+// ───────────────────────────────────────────────────────────────
+// LIVELLI GRAFICI: INGRESSI E TP
+// ───────────────────────────────────────────────────────────────
+long_visible  = hedge_on and long_entry  > 0
+short_visible = hedge_on and short_entry > 0
+
+// Linee ingresso
+plot(long_visible  ? long_entry           : na, "Long Entry",
+     color=color.new(color.lime, 0), linewidth=2, style=plot.style_linebr)
+plot(short_visible ? short_entry          : na, "Short Entry",
+     color=color.new(color.red, 0),  linewidth=2, style=plot.style_linebr)
+
+// TP originali (linee trattegiate)
+plot(long_visible  ? long_entry  + tp_usd : na, "TP Long",
+     color=color.new(color.lime, 60), linewidth=1, style=plot.style_linebr)
+plot(short_visible ? short_entry - tp_usd : na, "TP Short",
+     color=color.new(color.red, 60),  linewidth=1, style=plot.style_linebr)
+
+// ───────────────────────────────────────────────────────────────
+// EMA PLOTS
+// ───────────────────────────────────────────────────────────────
+plot(show_emas ? f : na, "EMA Fast", color=color.new(color.aqua,   40), linewidth=1)
+plot(show_emas ? m : na, "EMA Mid",  color=color.new(color.orange, 40), linewidth=1)
+plot(show_emas ? s : na, "EMA Slow", color=color.new(color.purple, 40), linewidth=1)
+
+// ───────────────────────────────────────────────────────────────
+// SEGNALI GRAFICI + LINEE BREAKEVEN
+// ───────────────────────────────────────────────────────────────
+
+// Freccia SU → "chiudi lo SHORT, tieni il LONG, target BE = close + tp_usd"
+plotshape(sig_close_short,
+          title="Chiudi Short - Tieni Long",
+          shape=shape.labelup,
+          location=location.belowbar,
+          color=color.new(color.lime, 0),
+          size=size.normal,
+          text="CHIUDI\nSHORT",
+          textcolor=color.black)
+
+// Freccia GIU → "chiudi il LONG, tieni lo SHORT, target BE = close - tp_usd"
+plotshape(sig_close_long,
+          title="Chiudi Long - Tieni Short",
+          shape=shape.labeldown,
+          location=location.abovebar,
+          color=color.new(color.red, 0),
+          size=size.normal,
+          text="CHIUDI\nLONG",
+          textcolor=color.white)
+
+// Linea di breakeven proiettata sul segnale
+if show_be and sig_close_short
+    be_val = be_close_short
+    be_line = line.new(bar_index, be_val, bar_index + 30, be_val,
+                       color=color.new(color.lime, 20), width=2, style=line.style_dashed)
+    label.new(bar_index + 30, be_val,
+              "BE LONG: " + str.tostring(math.round(be_val, 2)) + "$",
+              color=color.new(color.lime, 20),
+              textcolor=color.black,
+              size=size.small,
+              style=label.style_label_left)
+
+if show_be and sig_close_long
+    be_val = be_close_long
+    be_line = line.new(bar_index, be_val, bar_index + 30, be_val,
+                       color=color.new(color.orange, 20), width=2, style=line.style_dashed)
+    label.new(bar_index + 30, be_val,
+              "BE SHORT: " + str.tostring(math.round(be_val, 2)) + "$",
+              color=color.new(color.orange, 20),
+              textcolor=color.black,
+              size=size.small,
+              style=label.style_label_left)
+
+// ───────────────────────────────────────────────────────────────
+// TABELLA INFO (angolo top-right)
+// ───────────────────────────────────────────────────────────────
+var table tbl = table.new(position.top_right, 2, 9,
+                           bgcolor=color.new(color.black, 10),
+                           border_color=color.new(color.gray, 60), border_width=1,
+                           frame_color=color.gray, frame_width=1)
+
+if show_table and barstate.islast
+    pnl_color = combined_pnl >= 0 ? color.lime : color.red
+
+    // Header
+    table.cell(tbl, 0, 0, " GOLD HEDGE MANAGER ", bgcolor=color.new(color.navy, 20),
+               text_color=color.yellow, text_size=size.small, text_halign=text.align_left)
+    table.cell(tbl, 1, 0, hedge_on ? "HEDGE ON" : "NO HEDGE",
+               bgcolor=color.new(color.navy, 20),
+               text_color=hedge_on ? color.red : color.gray, text_size=size.small)
+
+    // Ingressi
+    table.cell(tbl, 0, 1, "Long Entry", text_color=color.silver, text_size=size.small,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 1, long_entry > 0 ? str.tostring(long_entry, "#.##") : "—",
+               text_color=color.lime, text_size=size.small)
+
+    table.cell(tbl, 0, 2, "Short Entry", text_color=color.silver, text_size=size.small,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 2, short_entry > 0 ? str.tostring(short_entry, "#.##") : "—",
+               text_color=color.red, text_size=size.small)
+
+    // P&L singole gambe
+    table.cell(tbl, 0, 3, "P&L Long", text_color=color.silver, text_size=size.small,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 3,
+               hedge_on and long_entry > 0 ? str.tostring(math.round(long_pnl, 2)) + " $" : "—",
+               text_color=long_pnl >= 0 ? color.lime : color.red, text_size=size.small)
+
+    table.cell(tbl, 0, 4, "P&L Short", text_color=color.silver, text_size=size.small,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 4,
+               hedge_on and short_entry > 0 ? str.tostring(math.round(short_pnl, 2)) + " $" : "—",
+               text_color=short_pnl >= 0 ? color.lime : color.red, text_size=size.small)
+
+    // Separatore
+    table.cell(tbl, 0, 5, "──────────", text_color=color.gray, text_size=size.tiny)
+    table.cell(tbl, 1, 5, "──────────", text_color=color.gray, text_size=size.tiny)
+
+    // P&L combinato
+    table.cell(tbl, 0, 6, "P&L Combinato", text_color=color.white, text_size=size.small,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 6,
+               hedge_on ? str.tostring(math.round(combined_pnl, 2)) + " $" : "—",
+               text_color=pnl_color, text_size=size.small)
+
+    // Breakeven targets
+    table.cell(tbl, 0, 7, "BE se chiudi LONG", text_color=color.orange, text_size=size.tiny,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 7,
+               hedge_on ? str.tostring(math.round(be_close_long, 2)) : "—",
+               text_color=color.orange, text_size=size.small)
+
+    table.cell(tbl, 0, 8, "BE se chiudi SHORT", text_color=color.aqua, text_size=size.tiny,
+               text_halign=text.align_left)
+    table.cell(tbl, 1, 8,
+               hedge_on ? str.tostring(math.round(be_close_short, 2)) : "—",
+               text_color=color.aqua, text_size=size.small)
+
+// ───────────────────────────────────────────────────────────────
+// ALERTS
+// ───────────────────────────────────────────────────────────────
+alertcondition(sig_close_short,
+               title="Chiudi SHORT → Tieni Long",
+               message="HEDGE SIGNAL: Chiudi la posizione SHORT. Il LONG deve raggiungere il breakeven combinato.")
+
+alertcondition(sig_close_long,
+               title="Chiudi LONG → Tieni Short",
+               message="HEDGE SIGNAL: Chiudi la posizione LONG. Lo SHORT deve raggiungere il breakeven combinato.")
+
+alertcondition(sig_close_short or sig_close_long,
+               title="Qualsiasi Segnale Hedge",
+               message="HEDGE SIGNAL: Controlla il grafico per la direzione di chiusura.")
